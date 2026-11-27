@@ -1,5 +1,5 @@
 const cds = require('@sap/cds');
-const { ensureFolder, confirmAdjuntos, rollbackAdjuntos } = require("./helpers/dms-helper");
+const { ensureFolder, confirmAdjuntos, rollbackAdjuntos, descargarAdjuntosZip } = require("./helpers/dms-helper");
 const { getUrlsAdjuntos,
   getValoresCabecera,
   getTablaSumatorias,
@@ -513,6 +513,8 @@ module.exports = cds.service.impl(async function () {
   this.on("confirmAdjuntos", async req => {
     await confirmAdjuntos(req);
   });
+
+  this.on("descargarAdjuntos", async req => descargarAdjuntosZip(req));
 
   this.on("rollbackAdjuntos", async req => {
     await rollbackAdjuntos(req);

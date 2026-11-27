@@ -1,3 +1,5 @@
+const cds = require("@sap/cds");
+const { PassThrough } = require("stream");
 const { getDmsClient } = require("./dms-client");
 const AppLog = require('../helpers/logging/app-log');
 const REPO_ID_DEV = "59ec1b8c-cf7c-465c-bd5b-460bcb6ca9a4";
@@ -177,7 +179,106 @@ async function rollbackAdjuntos(req) {
   }
 }
 
+/**
+ * Lista los documentos (no carpetas) de una carpeta del DMS.
+ * Devuelve [] si la carpeta no existe.
+ */
+async function listDocuments(absPath, req) {
+  const client = await getDmsClient();
+  const cmisPath = toCmisPath(absPath) + "?cmisselector=children&succinct=true&maxItems=1000";
+  let res;
+  try {
+    res = await client.tx(req).get(cmisPath);
+  } catch (err) {
+    const status = err?.reason?.response?.status ?? err?.response?.status ?? err?.status;
+    if (status == 404) return [];
+    throw err;
+  }
+  return (res?.objects || [])
+    .map(o => o?.object?.succinctProperties || {})
+    .filter(p => p["cmis:baseTypeId"] === "cmis:document")
+    .map(p => ({ id: p["cmis:objectId"], name: p["cmis:name"] }));
+}
+
+/**
+ * Abre el contenido de un documento del DMS como stream (sin bufferizar en memoria).
+ */
+async function getDocumentStream(objectId) {
+  const { executeHttpRequest } = require("@sap-cloud-sdk/http-client");
+  const destinationName = cds.env.requires.dmsdev.credentials.destination;
+  const res = await executeHttpRequest(
+    { destinationName },
+    {
+      method: "get",
+      url: `${BASE}/root?objectId=${encodeURIComponent(objectId)}&cmisselector=content`,
+      responseType: "stream"
+    }
+  );
+  return res.data;
+}
+
+/**
+ * Genera un ZIP (streaming) con todos los adjuntos de la carpeta solicitudes/<numeroSolicitud>.
+ * Los archivos se leen del DMS de a uno y se escriben al zip a medida que llegan.
+ */
+async function descargarAdjuntosZip(req) {
+  const numeroSolicitud = String(req.data.numeroSolicitud ?? "").trim();
+  if (!/^\d+$/.test(numeroSolicitud)) {
+    return req.reject(400, "numeroSolicitud inválido");
+  }
+
+  const docs = await listDocuments(`/solicitud-asientos-adjuntos/solicitudes/${numeroSolicitud}`, req);
+  AppLog.info(`[descargarAdjuntosZip] Solicitud ${numeroSolicitud}: ${docs.length} adjunto(s)`);
+  if (docs.length === 0) {
+    return req.reject(404, `La solicitud ${numeroSolicitud} no tiene adjuntos`);
+  }
+
+  const archiver = require("archiver");
+  const archive = archiver("zip", { zlib: { level: 6 } });
+  archive.on("warning", w => AppLog.warn("[descargarAdjuntosZip] warning", w));
+  // archiver usa su propio Readable; CAP exige un stream.Readable nativo
+  const out = new PassThrough();
+  archive.on("error", e => {
+    AppLog.error("❌ [descargarAdjuntosZip] 🔴 Error en zip", e);
+    out.destroy(e);
+  });
+  archive.pipe(out);
+
+  // Se llena en segundo plano mientras CAP ya está enviando la respuesta.
+  (async () => {
+    const usados = new Set();
+    for (const doc of docs) {
+      let name = String(doc.name || doc.id).replace(/[\\/]/g, "_");
+      for (let i = 1; usados.has(name.toLowerCase()); i++) {
+        name = name.replace(/(\.[^.]*)?$/, ext => ` (${i})${ext || ""}`);
+      }
+      usados.add(name.toLowerCase());
+
+      const src = await getDocumentStream(doc.id);
+      const entryDone = new Promise((resolve, reject) => {
+        archive.once("entry", resolve);
+        src.once("error", reject);
+      });
+      archive.append(src, { name });
+      await entryDone;
+    }
+    await archive.finalize();
+  })().catch(err => {
+    AppLog.error("❌ [descargarAdjuntosZip] 🔴 Error leyendo adjuntos del DMS", err);
+    archive.abort();
+    out.destroy(err);
+  });
+
+  return {
+    value: out,
+    mimetype: "application/zip",
+    filename: `adjuntos_${numeroSolicitud}.zip`
+  };
+}
+
 module.exports = {
+  listDocuments,
+  descargarAdjuntosZip,
   folderExists,
   createFolder,
   ensureFolder,

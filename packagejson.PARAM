@@ -8,6 +8,7 @@
     "@sap-cloud-sdk/http-client": "^4.1.2",
     "@sap/cds": "^9",
     "@sap/xssec": "^4",
+    "archiver": "^7.0.1",
     "axios": "^1.13.2",
     "express": "^4",
     "soap": "*",

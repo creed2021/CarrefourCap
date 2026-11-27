@@ -48,7 +48,9 @@ service GestionaAsientos {
     action   RegistrarRechazo(idSolicitud: UUID, emailAprobador: String, flujoaprobadores: String, motivoRechazo: String)                              returns String;
     action   ObtenerDatosFormularioAprobacion(id: UUID);
     action   RealizarContabilizacion(id: UUID)                                                                                                         returns String;
-    function ListarWorkflowsBPA()                                                                                                                      returns String;
+    // ITSAPFI-1397: descarga en ZIP de todos los adjuntos de la solicitud (carpeta DMS solicitudes/<numeroSolicitud>)
+    function descargarAdjuntos(numeroSolicitud: String)                                                                                                returns LargeBinary @Core.MediaType: 'application/zip';
+    function ListarWorkflowsBPA()                                                                                                                    returns String;
     // Mejora 22: emails (separados por coma) de los aprobadores de la solicitud que activaron el aviso de contabilización
     function ObtenerNotificadosContabilizacion(idSolicitud: String)                                                                                    returns String;
     function ObtenerSolicitanteNotificado(idSolicitud: String)                                                                                         returns String;
