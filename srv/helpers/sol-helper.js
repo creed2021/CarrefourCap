@@ -455,7 +455,8 @@ async function ValidaContabilizaAsiento(req, testDataIndicator) {
       const importe = item.clave === 50
         ? -Math.abs(Number(item.importe) || 0)
         : Math.abs(Number(item.importe) || 0);
-      const importeARS = importe * tipoCambioHeader;
+      const importeARSAbs = Math.round((Math.abs(importe) * tipoCambioHeader + Number.EPSILON) * 100) / 100;
+      const importeARS = (importe < 0 ? -importeARSAbs : importeARSAbs).toFixed(2);
       var cuentaFinal = 0;
       if (!testDataIndicator) {
         cuentaFinal = item.numero;
