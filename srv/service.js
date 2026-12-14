@@ -8,6 +8,7 @@ const { getUrlsAdjuntos,
   getAprobadoresNivel3,
   getAprobadoresNivel4,
   buildPayloadBPA,
+  validaPayloadBPA,
   callBPA,
   sembrarAprobadoresPendientes
 } = require("./helpers/bpa-helper");
@@ -28,14 +29,46 @@ module.exports = cds.service.impl(async function () {
   const DECISION_RECHAZO = "RECHAZO";
   const DECISION_PENDIENTE = "PENDIENTE";
 
-  function determinarProximoEstado(nivelQueAprobo, totalNiveles) {
+  function determinarProximoEstado(nivelQueAprobo, totalNiveles, nivelesConAprobadores = []) {
     if (nivelQueAprobo >= totalNiveles) return 'APO';
+    if (nivelesConAprobadores.length) {
+      const siguiente = Math.min(...nivelesConAprobadores.filter(n => n > nivelQueAprobo));
+      return Number.isFinite(siguiente) ? `P${siguiente}` : 'APO';
+    }
     const mapa = {
       1: 'P2', // aprobó N1 (Gte/Dir Área) → Pendiente Jefe Contabilidad
       2: 'P3', // aprobó N2 (Jefe Contabilidad) → Pendiente Gte/Dir Contabilidad
       3: 'P4', // aprobó N3 (Gte/Dir Contabilidad) → Pendiente CFO
     };
     return mapa[nivelQueAprobo] ?? 'APO';
+  }
+
+  const ESTADOS_FINALES = ['RDA', 'APO', 'CON'];
+  const MAX_NIVELES = 4;
+
+  function esTextoVacio(valor) {
+    return valor === undefined || valor === null || String(valor).trim() === '';
+  }
+
+  function esNivelValido(valor) {
+    const n = Number(valor);
+    return Number.isInteger(n) && n >= 1 && n <= MAX_NIVELES;
+  }
+
+  async function validaSolicitudAbierta(catalogService, solicitud, accion, req, codigoYaRegistrado) {
+    const estado = await catalogService.run(
+      SELECT.one.from('CatalogService.EstadosSolicitud').columns('codigo', 'nombre').where({ ID: solicitud.estadoSolicitud_ID })
+    );
+    if (!estado) {
+      return req.reject(409, `La solicitud ${solicitud.numeroSolicitud} no tiene un estado válido. No se puede registrar ${accion}.`);
+    }
+    if (codigoYaRegistrado && estado.codigo === codigoYaRegistrado) {
+      return { ...estado, yaRegistrado: true };
+    }
+    if (ESTADOS_FINALES.includes(estado.codigo)) {
+      return req.reject(409, `La solicitud ${solicitud.numeroSolicitud} está en estado '${estado.nombre}'. No se puede registrar ${accion}.`);
+    }
+    return estado;
   }
 
   async function getNextNumeroSolicitudFU(tx) {
@@ -102,6 +135,16 @@ module.exports = cds.service.impl(async function () {
       const listaurldms = await getUrlsAdjuntos(req);
       const payload = buildPayloadBPA(d, valores, tablasumatorias, n1, n2, n3, n4, listaurldms);
       console.info("🟩 [IniciaWorkflowBPA] Payload final:", JSON.stringify(payload, null, 2));
+      validaPayloadBPA(payload, req);
+      const primerNivel = [n1, n2, n3, n4].findIndex(arr => arr && arr.length > 0) + 1;
+      if (primerNivel > 1) {
+        const catalogService = await cds.connect.to('CatalogService');
+        const estadoInicial = await catalogService.run(
+          SELECT.one.from('CatalogService.EstadosSolicitud').where({ codigo: `P${primerNivel}` })
+        );
+        if (!estadoInicial) return req.reject(404, `No se encontró estado con código 'P${primerNivel}'. Verificar maestro EstadosSolicitud.`);
+        d.estadoSolicitud_ID = estadoInicial.ID;
+      }
       const id = await callBPA(payload, req);
       await sembrarAprobadoresPendientes(req.tx, req.data.ID, n1, n2, n3, n4);
       const niveles = [n1, n2, n3, n4].filter(arr => arr && arr.length > 0).length;
@@ -525,11 +568,14 @@ module.exports = cds.service.impl(async function () {
     const tx = req.tx;
     const numeroSolicitudPram = idSolicitud;
     try {
-      if (!numeroSolicitudPram || !emailAprobador) {
+      if (esTextoVacio(numeroSolicitudPram) || esTextoVacio(emailAprobador)) {
         return req.reject(400, "Debe enviar idSolicitud y emailAprobador.");
       }
-      if (!nivelAprobacion) {
-        return req.reject(400, "Debe enviar nivelAprobacion.");
+      if (!esNivelValido(nivelAprobacion)) {
+        return req.reject(400, `nivelAprobacion inválido (${nivelAprobacion}). Debe ser un entero entre 1 y ${MAX_NIVELES}.`);
+      }
+      if (!esTextoVacio(totalNiveles) && !esNivelValido(totalNiveles)) {
+        return req.reject(400, `totalNiveles inválido (${totalNiveles}). Debe ser un entero entre 1 y ${MAX_NIVELES}.`);
       }
       const catalogService = await cds.connect.to('CatalogService');
       console.info(`[RegistrarAprobacion] numeroSolicitud=${numeroSolicitudPram}, emailAprobador=${emailAprobador}, nivelAprobacion=${nivelAprobacion}, totalNiveles=${totalNiveles}`);
@@ -537,9 +583,34 @@ module.exports = cds.service.impl(async function () {
       if (!empleado) req.reject(404, `No se encontró empleado con email ${emailAprobador}`);
       const solicitud = await tx.run(SELECT.one.from('GestionaAsientos.CabeceraAsiento').where({ numeroSolicitud: numeroSolicitudPram }));
       if (!solicitud) req.reject(404, `No existe la solicitud con número ${numeroSolicitudPram}`);
-      const nivel = parseInt(nivelAprobacion);
-      const total = parseInt(totalNiveles ?? 1);
-      const proximoCodigo = determinarProximoEstado(nivel, total);
+      const nivel = Number(nivelAprobacion);
+      const nivelesSembrados = await tx.run(
+        SELECT.from('GestionaAsientos.AprobadorSolicitud').columns('nivelAprobacion', 'decision').where({ cabecera_ID: solicitud.ID })
+      );
+      const nivelesConAprobadores = [...new Set(nivelesSembrados.map(f => Number(f.nivelAprobacion)).filter(esNivelValido))];
+      const nivelMaximoSembrado = nivelesConAprobadores.length ? Math.max(...nivelesConAprobadores) : 0;
+      let total = esTextoVacio(totalNiveles) ? nivelMaximoSembrado : Number(totalNiveles);
+      if (!total) {
+        return req.reject(400, `No se puede determinar el nivel final de la solicitud ${numeroSolicitudPram}: falta totalNiveles.`);
+      }
+      if (nivelMaximoSembrado && total !== nivelMaximoSembrado) {
+        console.warn(`[RegistrarAprobacion] ⚠️ totalNiveles recibido (${total}) distinto al nivel más alto sembrado (${nivelMaximoSembrado}) en solicitud=${numeroSolicitudPram}. Se usa el sembrado.`);
+        total = nivelMaximoSembrado;
+      }
+      if (nivel > total) {
+        return req.reject(400, `nivelAprobacion (${nivel}) mayor al nivel final de la solicitud (${total}).`);
+      }
+      if (nivelesConAprobadores.length && !nivelesConAprobadores.includes(nivel)) {
+        return req.reject(400, `El nivel ${nivel} no tiene aprobadores asignados en la solicitud ${numeroSolicitudPram}. Niveles con aprobadores: ${nivelesConAprobadores.sort().join(', ')}.`);
+      }
+      const yaAprobado = nivelesSembrados.some(f => f.nivelAprobacion === String(nivel) && f.decision === DECISION_APROBACION);
+      const pendiente = nivelesSembrados.some(f => f.nivelAprobacion === String(nivel) && f.decision === DECISION_PENDIENTE);
+      if (yaAprobado && !pendiente) {
+        console.warn(`[RegistrarAprobacion] ⚠️ Nivel ${nivel} ya aprobado en solicitud=${numeroSolicitudPram}. Se ignora la llamada repetida.`);
+        return { message: "Aprobación ya registrada previamente", nombreAprobador: empleado.nombre ?? '' };
+      }
+      await validaSolicitudAbierta(catalogService, solicitud, 'la aprobación', req);
+      const proximoCodigo = determinarProximoEstado(nivel, total, nivelesConAprobadores);
       console.info(`[RegistrarAprobacion] Nivel=${nivel}, TotalNiveles=${total}, ProximoEstado=${proximoCodigo}`);
       const proximoEstado = await catalogService.run(
         SELECT.one.from('CatalogService.EstadosSolicitud').where({ codigo: proximoCodigo })
@@ -594,12 +665,20 @@ module.exports = cds.service.impl(async function () {
       const { idSolicitud, emailAprobador, flujoaprobadores, motivoRechazo } = req.data;
       const numeroSolicitudPram = idSolicitud;
       const tx = req.tx;
+      if (esTextoVacio(numeroSolicitudPram) || esTextoVacio(emailAprobador)) {
+        return req.reject(400, "Debe enviar idSolicitud y emailAprobador.");
+      }
       const catalogService = await cds.connect.to('CatalogService');
       console.info(`[RegistrarRechazo] numeroSolicitud=${numeroSolicitudPram}, emailAprobador=${emailAprobador}, motivoRechazo=${motivoRechazo}`);
       const empleado = await catalogService.run(SELECT.one.from('CatalogService.Empleados').where({ email: emailAprobador }));
       if (!empleado) req.reject(404, `No se encontró empleado con email ${emailAprobador}`);
       const solicitud = await tx.run(SELECT.one.from('GestionaAsientos.CabeceraAsiento').where({ numeroSolicitud: numeroSolicitudPram }));
       if (!solicitud) req.reject(404, `No existe la solicitud con número ${numeroSolicitudPram}`);
+      const estadoActual = await validaSolicitudAbierta(catalogService, solicitud, 'el rechazo', req, 'RDA');
+      if (estadoActual.yaRegistrado) {
+        console.warn(`[RegistrarRechazo] ⚠️ Solicitud=${numeroSolicitudPram} ya estaba rechazada. Se ignora la llamada repetida.`);
+        return { message: "Rechazo ya registrado previamente" };
+      }
       const updateResult = await tx.run(
         UPDATE('GestionaAsientos.AprobadorSolicitud')
           .set({

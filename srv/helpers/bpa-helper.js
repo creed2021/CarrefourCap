@@ -467,6 +467,51 @@ function buildPayloadBPA(d, valores, tablasumatorias, n1, n2, n3, n4, listaurldm
   }
 }
 
+const CAMPOS_CRITICOS_BPA = {
+  numerosolicitud: 'número de solicitud',
+  clasedocumento: 'clase de documento',
+  fechacontabilizacion: 'fecha de contabilización',
+  fechadocumento: 'fecha de documento',
+  sociedad: 'sociedad',
+  moneda: 'moneda',
+  solicitante: 'nombre del solicitante',
+  emailsolicitante: 'email del solicitante',
+  sector: 'sector',
+  tipoasiento: 'tipo de asiento',
+  subtipoasiento: 'subtipo de asiento'
+};
+
+function esVacio(valor) {
+  return valor === undefined || valor === null || String(valor).trim() === '' || String(valor) === 'undefined' || String(valor) === 'null';
+}
+
+function validaPayloadBPA(payload, req) {
+  const ctx = payload?.context || {};
+  const faltantes = Object.entries(CAMPOS_CRITICOS_BPA)
+    .filter(([campo]) => esVacio(ctx[campo]))
+    .map(([, nombre]) => nombre);
+  const [mes, anio] = String(ctx.periodo ?? '').split('/');
+  if (esVacio(mes) || esVacio(anio)) faltantes.push('período');
+  if (!Array.isArray(ctx.tablasumatorias) || ctx.tablasumatorias.length === 0) faltantes.push('tabla de sumatorias');
+  if (faltantes.length) {
+    AppLog.error(`❌ [validaPayloadBPA] Campos críticos vacíos: ${faltantes.join(', ')}`);
+    return req.reject(400, `No se puede iniciar el workflow: faltan datos obligatorios (${faltantes.join(', ')}).`);
+  }
+  let nivelesConAprobadores = 0;
+  for (const nivel of [1, 2, 3, 4]) {
+    const lista = ctx[`listamailsnivel${nivel}`] || [];
+    if (lista.some(esVacio)) {
+      AppLog.error(`❌ [validaPayloadBPA] Aprobadores sin email en el nivel ${nivel} (${NOMBRES_NIVEL[nivel]})`);
+      return req.reject(400, `No se puede iniciar el workflow: hay aprobadores sin email en el nivel ${nivel} (${NOMBRES_NIVEL[nivel]}).`);
+    }
+    if (lista.length) nivelesConAprobadores++;
+  }
+  if (!nivelesConAprobadores) {
+    AppLog.error(`❌ [validaPayloadBPA] La solicitud no tiene aprobadores en ningún nivel (sector ${ctx.sector})`);
+    return req.reject(400, `No se puede iniciar el workflow: no hay aprobadores configurados en ningún nivel para el sector ${ctx.sector}.`);
+  }
+}
+
 async function callBPA(payload, req) {
   AppLog.debug("[callBPA] Payload enviado:", JSON.stringify(payload, null, 2));
   AppLog.info("[callBPA] Entrando....:");
@@ -530,6 +575,7 @@ module.exports = {
   getAprobadoresNivel4,
   getUrlsAdjuntos,
   buildPayloadBPA,
+  validaPayloadBPA,
   callBPA,
   sembrarAprobadoresPendientes
 };
