@@ -43,7 +43,18 @@ module.exports = cds.service.impl(async function () {
     return mapa[nivelQueAprobo] ?? 'APO';
   }
 
-  const ESTADOS_FINALES = ['RDA', 'APO', 'CON'];
+  const ESTADOS_FINALES = ['RDA', 'APO', 'ECO', 'CON'];
+
+  async function cambiaEstadoEnTxPropia(cabeceraID, estadoDesdeID, estadoHastaID) {
+    const ctx = cds.context;
+    return cds.tx({ tenant: ctx?.tenant, user: ctx?.user }, tx =>
+      tx.run(
+        UPDATE('com.carrefour.journal.CabeceraAsiento')
+          .set({ estadoSolicitud_ID: estadoHastaID })
+          .where({ ID: cabeceraID, estadoSolicitud_ID: estadoDesdeID })
+      )
+    );
+  }
   const MAX_NIVELES = 4;
 
   function esTextoVacio(valor) {
@@ -164,15 +175,34 @@ module.exports = cds.service.impl(async function () {
     const numeroSolicitudParam = id;
     try {
       const catalogService = await cds.connect.to('CatalogService');
-      const estadoAprobada = await catalogService.run(
-        SELECT.one.from('CatalogService.EstadosSolicitud').where({ codigo: "APO" })
+      const estados = await catalogService.run(
+        SELECT.from('CatalogService.EstadosSolicitud').columns('ID', 'codigo').where({ codigo: { in: ['APO', 'ECO', 'CON'] } })
       );
-      if (!estadoAprobada) req.reject(404, `No se encontró estado con código 'APO'`);
+      const idEstado = Object.fromEntries(estados.map(e => [e.codigo, e.ID]));
+      const faltantes = ['APO', 'ECO', 'CON'].filter(c => !idEstado[c]);
+      if (faltantes.length) req.reject(404, `No se encontraron los estados ${faltantes.join(', ')}. Verificar maestro EstadosSolicitud.`);
       const cabecera = await SELECT.one
         .from('com.carrefour.journal.CabeceraAsiento')
         .where({ numeroSolicitud: numeroSolicitudParam });
-      if (!cabecera || cabecera.estadoSolicitud_ID != estadoAprobada.ID)
-        req.reject(400, `Solicitud con numero ${numeroSolicitudParam} no encontrada o en estado distinto a Aprobada`);
+      if (!cabecera) req.reject(400, `Solicitud con numero ${numeroSolicitudParam} no encontrada`);
+      if (cabecera.estadoSolicitud_ID === idEstado.CON) {
+        console.warn(`[EjecutarContabilizacionPorID] ⚠️ Solicitud=${numeroSolicitudParam} ya contabilizada (documento ${cabecera.numeroDocumentoSAP}). Se ignora la llamada repetida.`);
+        return {
+          success: true,
+          message: `Asiento ya contabilizado previamente (documento ${cabecera.numeroDocumentoSAP})`,
+          numeroDocumentoSAP: cabecera.numeroDocumentoSAP
+        };
+      }
+      if (cabecera.estadoSolicitud_ID === idEstado.ECO) {
+        req.reject(409, `La solicitud ${numeroSolicitudParam} tiene una contabilización en curso o pendiente de revisión manual. Verificar en S/4 antes de reintentar.`);
+      }
+      if (cabecera.estadoSolicitud_ID !== idEstado.APO) {
+        req.reject(400, `Solicitud con numero ${numeroSolicitudParam} en estado distinto a Aprobada`);
+      }
+      const bloqueada = await cambiaEstadoEnTxPropia(cabecera.ID, idEstado.APO, idEstado.ECO);
+      if (!bloqueada) {
+        req.reject(409, `La solicitud ${numeroSolicitudParam} ya está siendo contabilizada por otra llamada.`);
+      }
       const items = await SELECT
         .from('com.carrefour.journal.DetalleAsiento as D')
         .leftJoin('com.carrefour.journal.Cuenta as C').on`C.ID = D.cuentaContable_ID`
@@ -190,7 +220,16 @@ module.exports = cds.service.impl(async function () {
       if (!items) req.reject(400, `Items de CabeceraAsiento con numero de solicitud ${numeroSolicitudParam} no encontrados`);
       cabecera.items = items;
       req.data = cabecera;
-      return await ValidaContabilizaAsiento(req, false);
+      try {
+        return await ValidaContabilizaAsiento(req, false);
+      } catch (errContabilizacion) {
+        if (errContabilizacion.sinConfirmacionS4) {
+          console.error(`❌ [EjecutarContabilizacionPorID] Sin confirmación de S/4 para solicitud=${numeroSolicitudParam}. Queda 'En contabilización' para revisión manual.`);
+          throw errContabilizacion;
+        }
+        await cambiaEstadoEnTxPropia(cabecera.ID, idEstado.ECO, idEstado.APO);
+        throw errContabilizacion;
+      }
     } catch (err) {
       console.error("❌ [RegistrarRechazo] 🔴 Error detectado", err);
       if (err.code) {

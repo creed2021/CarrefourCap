@@ -2,6 +2,7 @@ const cds = require("@sap/cds");
 const { PassThrough } = require("stream");
 const { getDmsClient } = require("./dms-client");
 const AppLog = require('../helpers/logging/app-log');
+const { conReintentos, obtieneStatusHttp } = require('./retry-helper');
 const REPO_ID_DEV = "59ec1b8c-cf7c-465c-bd5b-460bcb6ca9a4";
 const REPO_ID_PRD = "f2fdf3d8-7692-4816-ba33-563a9390dae1";
 const BASE = `/browser/${REPO_ID_DEV}`;
@@ -25,12 +26,12 @@ async function folderExists(absPath, req) {
   try {
     const client = await getDmsClient();
     const cmisPath = toCmisPath(absPath) + "?cmisselector=object&succinct=true";
-    const res = await client.tx(req).get(cmisPath);
+    const res = await conReintentos('DMS folderExists', () => client.tx(req).get(cmisPath));
     AppLog.debug(`[folderExists] 🧩 ***********res folder exists = ${JSON.stringify(res, null, 2)}`);
     return true;
   } catch (err) {
     AppLog.debug(`[folderExists] 🧩 ***********errrrrrr = ${JSON.stringify(err, null, 2)}`);
-    if (err.reason.response.status == 404) {
+    if (obtieneStatusHttp(err) === 404) {
       return false;
     }
     AppLog.error("❌ [folderExists] 🔴 Error interno:", err);
@@ -56,9 +57,15 @@ async function createFolder(parentAbsPath, name, req) {
   form.append("succinct", "true");
   let headers = { "Content-Type": "application/x-www-form-urlencoded" };
   const data = form.toString();
-  await client.tx(req).post(parentCmis,
-    data,
-    headers);
+  try {
+    await conReintentos('DMS createFolder', () => client.tx(req).post(parentCmis, data, headers));
+  } catch (err) {
+    if (obtieneStatusHttp(err) === 409) {
+      AppLog.warn(`⚠️ [createFolder] La carpeta ${name} ya existe en ${parentAbsPath}`);
+      return;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -72,7 +79,7 @@ async function ensureFolder(absPath, req) {
     const exists = await folderExists(next, req);
     if (!exists) {
       const parent = current === "" ? "/" : current;
-      await createFolder(parent, p);
+      await createFolder(parent, p, req);
     }
     current = next;
   }
@@ -85,7 +92,7 @@ async function getObjectIdByPath(absPath, req) {
   const client = await getDmsClient();
   const cmisPath = toCmisPath(absPath) + "?cmisselector=object&succinct=true";
   AppLog.debug(`[getObjectIdByPath] cmisPath****** = ${cmisPath}`);
-  const res = await client.tx(req).get(cmisPath);
+  const res = await conReintentos('DMS getObjectIdByPath', () => client.tx(req).get(cmisPath));
   AppLog.debug("🟩 [getObjectIdByPath] Resultado busqueda carpeta", JSON.stringify(res, null, 2));
   return res?.succinctProperties?.["cmis:objectId"];
 }
@@ -105,7 +112,7 @@ async function moveFolder(sourceAbsPath, targetAbsPath, req) {
     throw new Error(`No se encontró carpeta destino: ${targetAbsPath}`);
   }
   const cmisPath = toCmisPath(`${BASE}/root/`) + `?cmisselector=children&objectId=${sourceId}&succinct=true`;
-  const res = await client.tx(req).get(cmisPath);
+  const res = await conReintentos('DMS listChildren', () => client.tx(req).get(cmisPath));
   AppLog.debug(`[moveFolder] 🧩 ***********res folder exists = ${JSON.stringify(res, null, 2)}`);
   let headers = { "Content-Type": "application/x-www-form-urlencoded" };
   for (const it of res.objects) {
@@ -118,9 +125,7 @@ async function moveFolder(sourceAbsPath, targetAbsPath, req) {
     form.append("sourceFolderId", sourceId);
     const data = form.toString();
     AppLog.debug(`[moveFolder] 🧩 **********FORM ${JSON.stringify(data, null, 2)}`);
-    await client.tx(req).post(`${BASE}/root/`,
-      data,
-      headers);
+    await conReintentos('DMS move', () => client.tx(req).post(`${BASE}/root/`, data, headers), { soloSinProcesar: true });
   }
 }
 
@@ -131,9 +136,9 @@ async function deleteTree(absPath, req) {
   const client = await getDmsClient();
   const cmisPath = toCmisPath(absPath) + "?cmisaction=deleteTree&allVersions=true&continueOnFailure=true";
   try {
-    await client.tx(req).post(cmisPath);
+    await conReintentos('DMS deleteTree', () => client.tx(req).post(cmisPath));
   } catch (e) {
-    if (e?.response?.status === 404) return;
+    if (obtieneStatusHttp(e) === 404) return;
     throw e;
   }
 }
@@ -188,10 +193,9 @@ async function listDocuments(absPath, req) {
   const cmisPath = toCmisPath(absPath) + "?cmisselector=children&succinct=true&maxItems=1000";
   let res;
   try {
-    res = await client.tx(req).get(cmisPath);
+    res = await conReintentos('DMS listDocuments', () => client.tx(req).get(cmisPath));
   } catch (err) {
-    const status = err?.reason?.response?.status ?? err?.response?.status ?? err?.status;
-    if (status == 404) return [];
+    if (obtieneStatusHttp(err) === 404) return [];
     throw err;
   }
   return (res?.objects || [])
@@ -206,14 +210,14 @@ async function listDocuments(absPath, req) {
 async function getDocumentStream(objectId) {
   const { executeHttpRequest } = require("@sap-cloud-sdk/http-client");
   const destinationName = cds.env.requires.dmsdev.credentials.destination;
-  const res = await executeHttpRequest(
+  const res = await conReintentos('DMS getDocumentStream', () => executeHttpRequest(
     { destinationName },
     {
       method: "get",
       url: `${BASE}/root?objectId=${encodeURIComponent(objectId)}&cmisselector=content`,
       responseType: "stream"
     }
-  );
+  ));
   return res.data;
 }
 

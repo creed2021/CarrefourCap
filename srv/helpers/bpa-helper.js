@@ -1,5 +1,6 @@
 const cds = require('@sap/cds');
 const AppLog = require('../helpers/logging/app-log');
+const { conReintentos } = require('./retry-helper');
 const DEFINITION_ID_BPA_DEV = "us30.process-automation-95oeuot4.ajustescontables.main";
 const URL_BPA_DEV = '/workflow/rest/v1/workflow-instances?environmentId=dev';
 const APIKEY_BPA_DEV = 'eoV2Z3u1DDGAQdusyr_qNQuU0Pjil5Rj';
@@ -520,9 +521,7 @@ async function callBPA(payload, req) {
     let header = {
       'irpa-api-key': APIKEY_BPA_DEV
     };
-    let oResult = await bpa_destination.tx(req).post(URL_BPA_DEV,
-      payload,
-      header);
+    let oResult = await conReintentos('BPA crear instancia', () => bpa_destination.tx(req).post(URL_BPA_DEV, payload, header), { soloSinProcesar: true });
     oResultoSTR = JSON.stringify(oResult, null, 2);
     AppLog.debug(`[callBPA] ✅ Solicitud registrada correctamente ${oResultoSTR}`);
     if (oResult.status !== "RUNNING") {

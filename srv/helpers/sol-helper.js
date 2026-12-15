@@ -3,6 +3,7 @@ const { getDestination } = require('@sap-cloud-sdk/connectivity');
 const { executeHttpRequest } = require('@sap-cloud-sdk/http-client');
 const xml2js = require('xml2js');
 const AppLog = require('../helpers/logging/app-log');
+const { conReintentos, clasificaFalla } = require('./retry-helper');
 const URL_S4_HANA_QAS = '/sap/bc/srt/xip/sap/journalentrycreaterequestconfi/300/journalentrycreaterequestconfi_b/journalentrycreaterequestconfi';
 const URL_S4_HANA_PRD = '/sap/bc/srt/xip/sap/journalentrycreaterequestconfi/300/journalentrycreaterequestconfi/journalentrycreaterequestconfi?saml2=disabled';
 
@@ -511,12 +512,25 @@ async function ValidaContabilizaAsiento(req, testDataIndicator) {
                     </soapenv:Body>
                   </soapenv:Envelope>`;
     AppLog.debug(`[ValidaContabilizaAsiento] 🚀 Enviando payload SOAP a SAP... ${xmlPayload}`);
-    const response = await executeHttpRequest(destination, {
-      method: 'POST',
-      url: URL_S4_HANA_QAS,
-      headers: { 'Content-Type': 'text/xml', 'Accept': 'text/xml' },
-      data: xmlPayload
-    });
+    let response;
+    try {
+      response = await conReintentos('S/4 contabilizar', () => executeHttpRequest(destination, {
+        method: 'POST',
+        url: URL_S4_HANA_QAS,
+        headers: { 'Content-Type': 'text/xml', 'Accept': 'text/xml' },
+        data: xmlPayload
+      }), { soloSinProcesar: true });
+    } catch (errHttp) {
+      if (!testDataIndicator && clasificaFalla(errHttp) === 'ambigua') {
+        AppLog.error(`❌ [ValidaContabilizaAsiento] S/4 no confirmó la contabilización de la solicitud ${numeroSol}`, errHttp);
+        const errSinConfirmacion = new Error(`No se recibió confirmación de S/4 para la solicitud ${numeroSol}. Verificar en S/4 si el asiento se registró antes de reintentar.`);
+        errSinConfirmacion.code = 504;
+        errSinConfirmacion.status = 504;
+        errSinConfirmacion.sinConfirmacionS4 = true;
+        throw errSinConfirmacion;
+      }
+      throw errHttp;
+    }
     const xmlResponse = response.data;
     AppLog.info('[ValidaContabilizaAsiento] 📦 Respuesta recibida desde SAP');
     const parsed = await xml2js.parseStringPromise(xmlResponse, {
@@ -561,8 +575,8 @@ async function ValidaContabilizaAsiento(req, testDataIndicator) {
         SELECT.one.from('CatalogService.EstadosSolicitud').where({ codigo: "CON" })
       );
       if (!estadoContabilizada) req.reject(404, `No se encontró estado con código 'CON'`);
-      await tx.run(
-        UPDATE('GestionaAsientos.CabeceraAsiento')
+      await cds.tx({ tenant: cds.context?.tenant, user: cds.context?.user }, txContabilizada => txContabilizada.run(
+        UPDATE('com.carrefour.journal.CabeceraAsiento')
           .set({
             numeroDocumentoSAP: numeroDocumento,
             numeroAsiento: numeroDocumento,
@@ -573,7 +587,7 @@ async function ValidaContabilizaAsiento(req, testDataIndicator) {
             estadoSolicitud_ID: estadoContabilizada.ID
           })
           .where({ ID: cabecera.ID })
-      );
+      ));
     }
     return {
       success: true,
