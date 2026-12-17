@@ -6,6 +6,45 @@ const AppLog = require('../helpers/logging/app-log');
 const { conReintentos, clasificaFalla } = require('./retry-helper');
 const URL_S4_HANA_QAS = '/sap/bc/srt/xip/sap/journalentrycreaterequestconfi/300/journalentrycreaterequestconfi_b/journalentrycreaterequestconfi';
 const URL_S4_HANA_PRD = '/sap/bc/srt/xip/sap/journalentrycreaterequestconfi/300/journalentrycreaterequestconfi/journalentrycreaterequestconfi?saml2=disabled';
+const URL_S4_CONSULTA_ASIENTOS = '/sap/opu/odata/sap/API_OPLACCTGDOCITEMCUBE_SRV/A_OperationalAcctgDocItemCube';
+
+async function obtieneDestinoS4() {
+  const remote = await cds.connect.to('S4HANA');
+  const destinationName = remote.options.credentials.destination;
+  const destination = await getDestination({ destinationName });
+  if (!destination) throw new Error(`No se encontró el destino ${destinationName}`);
+  return destination;
+}
+
+function literalOData(valor) {
+  return `'${String(valor).replace(/'/g, "''")}'`;
+}
+
+function fechaODataV2(valor) {
+  const ms = Number(String(valor ?? '').match(/-?\d+/)?.[0]);
+  return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : null;
+}
+
+async function ConsultaAsientoEnS4(numeroSolicitud, sociedad) {
+  const destination = await obtieneDestinoS4();
+  const condiciones = [`Reference1InDocumentHeader eq ${literalOData(numeroSolicitud)}`];
+  if (sociedad) condiciones.push(`CompanyCode eq ${literalOData(sociedad)}`);
+  const url = `${URL_S4_CONSULTA_ASIENTOS}?$filter=${encodeURIComponent(condiciones.join(' and '))}`
+    + '&$select=CompanyCode,FiscalYear,AccountingDocument,PostingDate&$top=1&$format=json';
+  const response = await conReintentos('S/4 consultar asiento', () => executeHttpRequest(destination, {
+    method: 'GET',
+    url,
+    headers: { Accept: 'application/json' }
+  }));
+  const fila = response?.data?.d?.results?.[0];
+  if (!fila?.AccountingDocument) return null;
+  return {
+    numeroDocumento: String(fila.AccountingDocument).padStart(10, '0'),
+    codigoEmpresa: fila.CompanyCode || sociedad || null,
+    anioFiscal: Number(fila.FiscalYear) || null,
+    fechaContabilizacion: fechaODataV2(fila.PostingDate)
+  };
+}
 
 function safeUndef(value) {
   if (
@@ -523,7 +562,7 @@ async function ValidaContabilizaAsiento(req, testDataIndicator) {
     } catch (errHttp) {
       if (!testDataIndicator && clasificaFalla(errHttp) === 'ambigua') {
         AppLog.error(`❌ [ValidaContabilizaAsiento] S/4 no confirmó la contabilización de la solicitud ${numeroSol}`, errHttp);
-        const errSinConfirmacion = new Error(`No se recibió confirmación de S/4 para la solicitud ${numeroSol}. Verificar en S/4 si el asiento se registró antes de reintentar.`);
+        const errSinConfirmacion = new Error(`No se recibió confirmación de S/4 para la solicitud ${numeroSol}. Al reintentar, pasados unos minutos, se verifica en S/4 si el asiento se registró.`);
         errSinConfirmacion.code = 504;
         errSinConfirmacion.status = 504;
         errSinConfirmacion.sinConfirmacionS4 = true;
@@ -616,5 +655,6 @@ module.exports = {
   ReemplazaCuentaPorID,
   CompletaCamposCabecera,
   ObtenerIDSubtipoAsiento,
-  ValidaContabilizaAsiento
+  ValidaContabilizaAsiento,
+  ConsultaAsientoEnS4
 };

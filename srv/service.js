@@ -13,6 +13,7 @@ const { getUrlsAdjuntos,
   sembrarAprobadoresPendientes
 } = require("./helpers/bpa-helper");
 const { ValidaContabilizaAsiento,
+  ConsultaAsientoEnS4,
   ReemplazaMailSolicitantePorID,
   CompletaCamposCabecera,
   ReemplazaCuentaPorID,
@@ -56,6 +57,49 @@ module.exports = cds.service.impl(async function () {
     );
   }
   const MAX_NIVELES = 4;
+  const MINUTOS_ESPERA_VERIFICACION_S4 = 10;
+
+  async function resuelveSolicitudEnContabilizacion(cabecera, idEstado, req) {
+    const numero = cabecera.numeroSolicitud;
+    const desde = new Date(cabecera.modifiedAt).getTime();
+    if (Number.isFinite(desde) && Date.now() - desde < MINUTOS_ESPERA_VERIFICACION_S4 * 60000) {
+      req.reject(409, `La solicitud ${numero} tiene una contabilización en curso o sin confirmar. Reintentar en ${MINUTOS_ESPERA_VERIFICACION_S4} minutos.`);
+    }
+    let asiento;
+    try {
+      asiento = await ConsultaAsientoEnS4(numero, cabecera.sociedad);
+    } catch (errConsulta) {
+      console.error(`❌ [EjecutarContabilizacionPorID] No se pudo verificar en S/4 la solicitud=${numero}`, errConsulta);
+      req.reject(409, `La solicitud ${numero} quedó sin confirmación de S/4 y no se pudo verificar si el asiento existe. Reintentar más tarde o verificar en S/4.`);
+    }
+    if (asiento) {
+      const ctx = cds.context;
+      const actualizadas = await cds.tx({ tenant: ctx?.tenant, user: ctx?.user }, tx => tx.run(
+        UPDATE('com.carrefour.journal.CabeceraAsiento')
+          .set({
+            numeroDocumentoSAP: asiento.numeroDocumento,
+            numeroAsiento: asiento.numeroDocumento,
+            numeroDocumentoContable: asiento.numeroDocumento,
+            fechaContabilizacion: asiento.fechaContabilizacion || new Date().toISOString().slice(0, 10),
+            CodigoEmpresaContabilizacion: asiento.codigoEmpresa,
+            AnioFiscalContabilizacion: asiento.anioFiscal,
+            estadoSolicitud_ID: idEstado.CON
+          })
+          .where({ ID: cabecera.ID, estadoSolicitud_ID: idEstado.ECO })
+      ));
+      if (!actualizadas) req.reject(409, `La solicitud ${numero} cambió de estado durante la verificación en S/4.`);
+      console.warn(`⚠️ [EjecutarContabilizacionPorID] Solicitud=${numero} sin confirmación previa: el asiento existe en S/4 (documento ${asiento.numeroDocumento}). Se marca como contabilizada.`);
+      return {
+        success: true,
+        message: `Asiento ya registrado en S/4 (documento ${asiento.numeroDocumento}). Solicitud actualizada a Contabilizada.`,
+        numeroDocumentoSAP: asiento.numeroDocumento
+      };
+    }
+    const liberada = await cambiaEstadoEnTxPropia(cabecera.ID, idEstado.ECO, idEstado.APO);
+    if (!liberada) req.reject(409, `La solicitud ${numero} cambió de estado durante la verificación en S/4.`);
+    console.warn(`⚠️ [EjecutarContabilizacionPorID] Solicitud=${numero} sin confirmación previa: el asiento no existe en S/4. Se reintenta la contabilización.`);
+    return null;
+  }
 
   function esTextoVacio(valor) {
     return valor === undefined || valor === null || String(valor).trim() === '';
@@ -194,7 +238,9 @@ module.exports = cds.service.impl(async function () {
         };
       }
       if (cabecera.estadoSolicitud_ID === idEstado.ECO) {
-        req.reject(409, `La solicitud ${numeroSolicitudParam} tiene una contabilización en curso o pendiente de revisión manual. Verificar en S/4 antes de reintentar.`);
+        const resuelta = await resuelveSolicitudEnContabilizacion(cabecera, idEstado, req);
+        if (resuelta) return resuelta;
+        cabecera.estadoSolicitud_ID = idEstado.APO;
       }
       if (cabecera.estadoSolicitud_ID !== idEstado.APO) {
         req.reject(400, `Solicitud con numero ${numeroSolicitudParam} en estado distinto a Aprobada`);
@@ -224,7 +270,7 @@ module.exports = cds.service.impl(async function () {
         return await ValidaContabilizaAsiento(req, false);
       } catch (errContabilizacion) {
         if (errContabilizacion.sinConfirmacionS4) {
-          console.error(`❌ [EjecutarContabilizacionPorID] Sin confirmación de S/4 para solicitud=${numeroSolicitudParam}. Queda 'En contabilización' para revisión manual.`);
+          console.error(`❌ [EjecutarContabilizacionPorID] Sin confirmación de S/4 para solicitud=${numeroSolicitudParam}. Queda 'En contabilización' hasta verificarlo en S/4 al reintentar.`);
           throw errContabilizacion;
         }
         await cambiaEstadoEnTxPropia(cabecera.ID, idEstado.ECO, idEstado.APO);
